@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
-from . import config, news, storage
+from . import config, news, shops, storage
 from .db import DB
 from .jobs import Tracker
 
@@ -105,9 +105,18 @@ VIEWS = [
     ("upcoming", "Upcoming"),
     ("preorder", "Preorder live"),
     ("purchased", "Purchased"),
+    ("duplicates", "Duplicates"),
     ("hidden", "Hidden"),
     ("all", "All"),
 ]
+
+
+def _counts(today: str) -> dict:
+    """What each view holds: Blu-ray.com's entries, and the shops' where a view has those."""
+    counts = db.counts(today)
+    for view in ("purchased", "duplicates"):
+        counts[view] += len(db.shop_entries(view, (shop.key for shop in tracker.shops)))
+    return counts
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -120,7 +129,8 @@ async def index(request: Request, view: str = "upcoming"):
             "view": view,
             "views": VIEWS,
             "releases": db.list_releases(view, today),
-            "counts": db.counts(today),
+            "shop_entries": db.shop_entries(view, (shop.key for shop in tracker.shops)),
+            "counts": _counts(today),
             "health": db.health(),
             "last_run": tracker.last_run,
             "last_result": tracker.last_result,
@@ -133,6 +143,7 @@ async def index(request: Request, view: str = "upcoming"):
             "shop_counts": db.shop_counts(),
             "shop_items": db.shop_in_stock(shop.key for shop in tracker.shops),
             "shop_names": {shop.key: shop.name for shop in tracker.shops},
+            "all_shop_names": {shop.key: shop.name for shop in shops.SHOPS},
             "shop_poll_minutes": tracker.shop_poll_minutes,
             "shop_reader": tracker.reader_name,
             "last_shop_run": tracker.last_shop_run,
@@ -151,12 +162,20 @@ class Flag(BaseModel):
 
 @app.post("/api/releases/{rid}/{flag}")
 async def set_flag(rid: int, flag: str, body: Flag):
-    if flag not in {"purchased", "hidden"}:
+    if flag not in {"purchased", "hidden", "wanted"}:
         raise HTTPException(404)
     if db.get_release(rid) is None:
         raise HTTPException(404)
     db.set_flag(rid, flag, body.value)
     return {"id": rid, flag: body.value}
+
+
+@app.post("/api/shops/{shop}/{pid}/{flag}")
+async def set_shop_flag(shop: str, pid: int, flag: str, body: Flag):
+    if flag not in {"purchased", "wanted"} or db.get_shop_item(shop, pid) is None:
+        raise HTTPException(404)
+    db.set_shop_flag(shop, pid, flag, body.value)
+    return {"shop": shop, "id": pid, flag: body.value}
 
 
 @app.get("/api/releases")
@@ -172,7 +191,7 @@ async def api_summary():
     upcoming = db.list_releases("upcoming", today)
     next_up = next((r for r in upcoming if r["release_date"]), None)
     return {
-        **db.counts(today),
+        **_counts(today),
         "next_title": next_up["title"] if next_up else None,
         "next_date": next_up["release_date"] if next_up else None,
         "last_run": tracker.last_run,

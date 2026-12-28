@@ -230,6 +230,7 @@ class Tracker:
         self.db.set_meta("shop_reader", now)
 
     async def send_digest(self, force: bool = False) -> str:
+        self.db.drop_bought_from_digest()
         releases = self.db.pending_digest()
         headlines = self.db.pending_headlines() if self.s.news_enabled else []
         if not releases and not headlines and not force:
