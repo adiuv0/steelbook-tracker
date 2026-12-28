@@ -32,6 +32,7 @@
   button { font: inherit; cursor: pointer; border: 1px solid var(--line); background: var(--panel);
            color: var(--text); border-radius: 8px; padding: 5px 10px; font-size: 13px; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.small { padding: 0 7px; font-size: 12px; border-radius: 6px; margin-left: 4px; }
   button.on { background: var(--ok); border-color: var(--ok); color: #fff; }
   /* The one action in a row of tabs: outlined so it doesn't pass for one of them. */
   #scan { border-color: var(--accent); color: var(--accent); font-weight: 600; }
@@ -95,13 +96,24 @@
   <span class="spacer"></span>
   <button id="scan" data-last-run="{{ last_run or '' }}" title="Scan Blu-ray.com now and read the shops again. A shop that was just asked is left alone, and so are all of them for a while after one turns the tracker away." {{ 'disabled' if scanning }}>{{ 'Scanning…' if scanning else '↻ Scan now' }}</button>
 </nav>
+{# For another entry of a film that was bought: why it is quiet, and the way to change that. #}
+{% macro bought_note(e) %}
+  {% if e.duplicate %}<div class="meta">You bought {{ e.bought_as }}, so this one sends no alerts.</div>
+  {% elif e.bought_as %}<div class="meta">You bought {{ e.bought_as }}, and asked for alerts on this one too.</div>{% endif %}
+{% endmacro %}
+{% macro bought_button(e) %}
+  {% if e.bought_as %}<button data-flag="wanted" data-value="{{ 0 if e.wanted else 1 }}">{{ 'Stop alerts' if e.wanted else 'Alert me anyway' }}</button>{% endif %}
+{% endmacro %}
 <main>
   {% set watched_shops = shop_names.values()|map('lower')|list %}
-  {% if releases %}
+  {% if view == 'duplicates' and (releases or shop_entries) %}
+  <p class="meta">Other entries for films you've marked purchased. They send no alerts. If one is a different steelbook that you do want, press <strong>Alert me anyway</strong>.</p>
+  {% endif %}
+  {% if releases or shop_entries %}
   <div class="grid">
     {% for r in releases %}
     {% set released = r.release_date and r.release_date < today %}
-    <div class="card {{ 'done' if r.purchased or r.hidden }}" data-id="{{ r.id }}">
+    <div class="card {{ 'done' if r.purchased or r.hidden }}" data-api="/api/releases/{{ r.id }}">
       {% if r.cover %}<img class="cover" src="{{ r.cover }}" alt="" loading="lazy">{% else %}<div class="cover"></div>{% endif %}
       <div class="body">
         <a class="title" href="{{ r.url }}" target="_blank" rel="noopener">{{ r.title }}</a>
@@ -126,11 +138,35 @@
         <div class="meta">Sold only at {{ r.exclusive }}, whose stock the tracker can't see, so it can't alert you when this goes on sale.</div>
         {% endif %}
         {% endif %}
+        {{ bought_note(r) }}
         <div class="actions">
+          {{ bought_button(r) }}
           <button data-flag="purchased" data-value="{{ 0 if r.purchased else 1 }}" class="{{ 'on' if r.purchased }}">
             {{ '✓ Purchased' if r.purchased else 'Mark purchased' }}</button>
           <button data-flag="hidden" data-value="{{ 0 if r.hidden else 1 }}">{{ 'Unhide' if r.hidden else 'Hide' }}</button>
           {% if r.buy_url %}<a href="{{ r.buy_url }}" target="_blank" rel="noopener">Buy</a>{% endif %}
+        </div>
+      </div>
+    </div>
+    {% endfor %}
+    {# The shops' own listings, in the two views that have them: purchased and duplicates. #}
+    {% for i in shop_entries %}
+    <div class="card {{ 'done' if i.purchased }}" data-api="/api/shops/{{ i.shop }}/{{ i.id }}">
+      {% if i.image %}<img class="cover" src="{{ i.image }}" alt="" loading="lazy">{% else %}<div class="cover"></div>{% endif %}
+      <div class="body">
+        <a class="title" href="{{ i.url }}" target="_blank" rel="noopener">{{ i.title }}</a>
+        {% if i.studio %}<div class="meta">{{ i.studio }}</div>{% endif %}
+        <div class="badges">
+          <span class="badge store">{{ all_shop_names.get(i.shop, i.shop) }}</span>
+          {% if not i.available %}<span class="badge out">Can't be ordered</span>
+          {% elif i.preorder %}<span class="badge pre">Pre-order</span>{% endif %}
+          {% if i.price %}<span class="badge">{{ i.price }}</span>{% endif %}
+        </div>
+        {{ bought_note(i) }}
+        <div class="actions">
+          {{ bought_button(i) }}
+          <button data-flag="purchased" data-value="{{ 0 if i.purchased else 1 }}" class="{{ 'on' if i.purchased }}">
+            {{ '✓ Purchased' if i.purchased else 'Mark purchased' }}</button>
         </div>
       </div>
     </div>
@@ -160,8 +196,9 @@
       {% if shop_items %}
       <ul>
       {% for i in shop_items %}
-        <li><a href="{{ i.url }}" target="_blank" rel="noopener">{{ i.title }}</a>
-          <div class="meta">{{ shop_names[i.shop] }}{% if i.studio %} · {{ i.studio }}{% endif %}{% if i.price %} · {{ i.price }}{% endif %} · {{ 'Pre-order' if i.preorder else 'In stock' }}</div>
+        <li data-api="/api/shops/{{ i.shop }}/{{ i.id }}"><a href="{{ i.url }}" target="_blank" rel="noopener">{{ i.title }}</a>
+          <div class="meta">{{ shop_names[i.shop] }}{% if i.studio %} · {{ i.studio }}{% endif %}{% if i.price %} · {{ i.price }}{% endif %} · {{ 'Pre-order' if i.preorder else 'In stock' }}
+            <button class="small" data-flag="purchased" data-value="1">Mark purchased</button></div>
         </li>
       {% endfor %}
       </ul>
@@ -190,11 +227,10 @@
   </section>
 </main>
 <script>
-document.querySelectorAll('.card button[data-flag]').forEach(btn => {
+document.querySelectorAll('[data-api] button[data-flag]').forEach(btn => {
   btn.addEventListener('click', async () => {
-    const id = btn.closest('.card').dataset.id;
     btn.disabled = true;
-    const res = await fetch(`/api/releases/${id}/${btn.dataset.flag}`, {
+    const res = await fetch(`${btn.closest('[data-api]').dataset.api}/${btn.dataset.flag}`, {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({value: btn.dataset.value === '1'})
     });

@@ -23,11 +23,24 @@ Notifications go to a Home Assistant webhook:
 | Daily at `DIGEST_TIME` | One summary of newly announced steelbooks and new steelbook headlines |
 | A source fails 3 runs in a row | One "source failing" push, and one "recovered" push when it comes back |
 
-Anything you mark **Purchased** or **Hide** in the web UI stops generating alerts from Blu-ray.com. The shops' alerts are separate: a shop's listing isn't matched to a card, so marking a title doesn't silence a restock of it at a shop.
+Mark a steelbook **Purchased** in the web UI and you stop hearing about that film altogether: see [Duplicates](#duplicates). **Hide** silences only the one entry you press it on.
 
 If Home Assistant can't be reached, the alert is kept and sent on a later scan, and the failure is listed under **Sources** in the web UI. With no webhook set at all, alerts are only written to the container log and the page says notifications are off.
 
 The very first run is a quiet seed: it records everything already announced, then sends a single "tracker is running" message instead of dozens of alerts.
+
+### Duplicates
+
+One film turns up many times: Blu-ray.com lists every edition and store exclusive separately, and the shops list it again under names of their own. Marking any one of those entries **Purchased** covers the film. Its other entries, including ones that appear later, send no preorder, restock, new-listing or digest alerts, headlines that open with the film's name stay out of the digest, and the entries move from **Upcoming** to the **Duplicates** tab, each with the title you bought. Shop listings can be marked too: press **Mark purchased** under **At the shops**, or on the listing's card in **Duplicates**.
+
+If an entry there is a different steelbook that you do want, press **Alert me anyway** on it. Taking the **Purchased** mark off brings all the others back.
+
+Nothing the sources publish says that two entries belong together, so the tracker goes by the film's name. It has to be the same once edition, format and packaging words are taken off, so sequels, seasons, trilogies and box sets count as films of their own. Two films can share a name, so:
+
+- When both entries give a year, the years have to agree, give or take one. Blu-ray.com nearly always gives one, the shops hardly ever.
+- Without a year, a different studio, or two films of that name on the tracker, is reason enough to keep alerting. (Someone who bought the 2025 "Dracula" still hears about Universal's.)
+
+When in doubt it alerts, so a duplicate can still get through now and then, for instance when a shop misspells a title. Mark that entry **Purchased** as well and it is quiet.
 
 ### Store exclusives, and what can't be alerted on
 
@@ -57,7 +70,7 @@ What can be ordered right now is listed under **At the shops** on the web page, 
 
 Things to know:
 
-- Shop listings are not matched to the cards from Blu-ray.com. The same film can appear in both places, and **Purchased** / **Hide** on a card doesn't stop a shop alert for it.
+- The same film can be on a card from Blu-ray.com and at a shop, and until you mark one of them **Purchased** each sends its own alerts. After that both are quiet: see [Duplicates](#duplicates).
 - A hot title can sell out between two checks. Lower `SHOP_POLL_MINUTES` (minimum 10, or 60 when the shops are read with a browser) to look more often, but read the next point first.
 - All three shops run on Shopify, which limits automated readers, and since May 2026 limits most strictly the ones that don't sign their requests. The tracker doesn't. A reader Shopify has had enough of is answered "too many requests", and it stays refused for a good while if it keeps asking. So the tracker asks for little: one request per shop per read, the shops a few seconds apart, and never the same shop twice within five minutes. When a shop says "too many requests" the read stops there and no shop is asked for half an hour (the shops refuse together, so asking the next one only adds to the tally). If the next read is refused too the wait doubles, and again, up to four hours, so while Shopify is refusing the tracker it gets one request per wait instead of a steady stream. Meanwhile the shops show as failing under **Sources**, keep the listings they had, and the **At the shops** panel says until when they are being left alone. Three refused reads in a row send the usual "source failing" alert. These rules hold whatever starts a read: the timer, a restart of the container, or **Scan now**. How long Shopify keeps refusing is up to Shopify; on 2026-11-21 it was still refusing an hour and a half after the first refusal. Asking more often can only make the limit bite more. Out of the box the tracker does not use a browser to get round it; that is a separate setting you switch on yourself: see [Reading the shops with a browser](#reading-the-shops-with-a-browser).
 - **Scan now** (top right of the page) scans Blu-ray.com and reads the shops again. Pressing it repeatedly does not ask the shops repeatedly: a shop that was asked in the last five minutes is skipped, so are all of them while they are being left alone, and the panel says so.
@@ -153,9 +166,10 @@ Data lives in `/data/tracker.db` (SQLite). Back it up by copying the file. (`/da
 
 ## API
 
-- `GET /api/releases?view=upcoming|preorder|purchased|hidden|all` – JSON list.
-- `GET /api/summary` – counts, the next release, whether a scan is running (`scanning`) or the shops are being read (`shops_checking`), when the shops were last read, how they are read (`shop_reader`: `feed` or `browser`), until when they are being left alone after a "too many requests" or a check for people (`shops_left_alone_until`, otherwise `null`), how many sources are failing, and `data_persistent` (`false` when the database would not survive a container update); handy for a Home Assistant REST sensor.
-- `POST /api/releases/{id}/purchased` or `/hidden` with `{"value": true}`.
+- `GET /api/releases?view=upcoming|preorder|purchased|duplicates|hidden|all` – JSON list of Blu-ray.com's entries. `bought_as` is the title you bought when an entry is another one for the same film, and `duplicate` says whether it is kept quiet for that.
+- `GET /api/summary` – counts (`purchased` and `duplicates` include the shops' listings), the next release, whether a scan is running (`scanning`) or the shops are being read (`shops_checking`), when the shops were last read, how they are read (`shop_reader`: `feed` or `browser`), until when they are being left alone after a "too many requests" or a check for people (`shops_left_alone_until`, otherwise `null`), how many sources are failing, and `data_persistent` (`false` when the database would not survive a container update); handy for a Home Assistant REST sensor.
+- `POST /api/releases/{id}/purchased`, `/hidden` or `/wanted` with `{"value": true}`. `wanted` is **Alert me anyway**.
+- `POST /api/shops/{shop}/{id}/purchased` or `/wanted`, the same for a shop's listing (`shop` is its setting name).
 - `POST /api/scan` – start a scan now (Blu-ray.com and the shops). `POST /api/digest` – send the digest now.
 
 ## Home Assistant

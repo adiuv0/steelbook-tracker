@@ -6,6 +6,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .match import Bought, film_of
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS releases (
     id                INTEGER PRIMARY KEY,   -- Blu-ray.com product id
@@ -29,6 +31,7 @@ CREATE TABLE IF NOT EXISTS releases (
     preorder_seen_at  TEXT,
     purchased         INTEGER NOT NULL DEFAULT 0,
     hidden            INTEGER NOT NULL DEFAULT 0,
+    wanted            INTEGER NOT NULL DEFAULT 0, -- alert about it though the film was bought
     digest_sent       INTEGER NOT NULL DEFAULT 0,
     preorder_notified INTEGER NOT NULL DEFAULT 0,
     seeded            INTEGER NOT NULL DEFAULT 0  -- found during the first (quiet) scan
@@ -56,6 +59,8 @@ CREATE TABLE IF NOT EXISTS shop_items (
     last_seen  TEXT NOT NULL,
     alert      TEXT,                        -- 'new' or 'restock' while an alert waits to be sent
     alerted_at TEXT,
+    purchased  INTEGER NOT NULL DEFAULT 0,
+    wanted     INTEGER NOT NULL DEFAULT 0,  -- alert about it though the film was bought
     PRIMARY KEY (shop, id)
 );
 
@@ -85,13 +90,20 @@ CREATE TABLE IF NOT EXISTS meta (
 
 
 # Columns added after the first release; created on startup if missing.
-MIGRATIONS = [
-    ("availability", "TEXT"),
-    ("seeded", "INTEGER NOT NULL DEFAULT 0"),
-    ("unavailable", "INTEGER NOT NULL DEFAULT 0"),
-    ("restock_pending", "INTEGER NOT NULL DEFAULT 0"),
-    ("exclusive", "TEXT"),
-]
+MIGRATIONS = {
+    "releases": [
+        ("availability", "TEXT"),
+        ("seeded", "INTEGER NOT NULL DEFAULT 0"),
+        ("unavailable", "INTEGER NOT NULL DEFAULT 0"),
+        ("restock_pending", "INTEGER NOT NULL DEFAULT 0"),
+        ("exclusive", "TEXT"),
+        ("wanted", "INTEGER NOT NULL DEFAULT 0"),
+    ],
+    "shop_items": [
+        ("purchased", "INTEGER NOT NULL DEFAULT 0"),
+        ("wanted", "INTEGER NOT NULL DEFAULT 0"),
+    ],
+}
 
 # Rows not yet confirmed on their product page are shown too, flagged as unverified,
 # so a slow or interrupted check never hides a listing.
@@ -110,11 +122,12 @@ class DB:
         self.path = path
         with self.conn() as c:
             c.executescript(SCHEMA)
-            cols = {r["name"] for r in c.execute("PRAGMA table_info(releases)")}
-            for name, ddl in MIGRATIONS:
-                if name not in cols:
-                    c.execute(f"ALTER TABLE releases ADD COLUMN {name} {ddl}")
-            if "unavailable" not in cols:
+            had = {table: {r["name"] for r in c.execute(f"PRAGMA table_info({table})")} for table in MIGRATIONS}
+            for table, columns in MIGRATIONS.items():
+                for name, ddl in columns:
+                    if name not in had[table]:
+                        c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+            if "unavailable" not in had["releases"]:
                 # Titles already known to be unavailable are watched for a restock from day one.
                 c.execute("UPDATE releases SET unavailable=1 WHERE lower(availability) LIKE '%unavailable%'")
 
@@ -141,6 +154,33 @@ class DB:
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (key, value),
             )
+
+    # --- duplicates -------------------------------------------------------
+    # Marking one entry purchased covers the film: every other entry for it, at Blu-ray.com
+    # or at a shop, is a duplicate and stays quiet, unless the owner asked for alerts on it
+    # (``wanted``). Nothing is written for that. It is worked out on every read, so taking
+    # the purchased mark off again brings the others back.
+
+    @staticmethod
+    def _bought(c: sqlite3.Connection) -> Bought:
+        rows = [*c.execute("SELECT title, edition, year, studio, purchased FROM releases"),
+                *c.execute("SELECT title, studio, purchased FROM shop_items")]
+        return Bought(((film_of(r), r["title"]) for r in rows if r["purchased"]), map(film_of, rows))
+
+    def _with_duplicates(self, c: sqlite3.Connection, rows: Iterable[sqlite3.Row]) -> list[dict]:
+        """The rows, each with ``bought_as`` (the title that was bought when this is another
+        entry for the same film, otherwise None) and ``duplicate`` (it is kept quiet)."""
+        bought = self._bought(c)
+        out = []
+        for row in rows:
+            r = dict(row)
+            r["bought_as"] = None if r["purchased"] else bought.entry(film_of(row))
+            r["duplicate"] = r["bought_as"] is not None and not r["wanted"]
+            out.append(r)
+        return out
+
+    def _without_duplicates(self, c: sqlite3.Connection, rows: Iterable[sqlite3.Row]) -> list[dict]:
+        return [r for r in self._with_duplicates(c, rows) if not r["duplicate"]]
 
     # --- releases ---------------------------------------------------------
     def get_release(self, rid: int) -> sqlite3.Row | None:
@@ -248,23 +288,21 @@ class DB:
                 "SELECT COUNT(*) FROM releases WHERE last_checked IS NULL AND hidden=0 AND purchased=0"
             ).fetchone()[0]
 
-    def pending_preorder_alerts(self) -> list[sqlite3.Row]:
+    def pending_preorder_alerts(self) -> list[dict]:
         with self.conn() as c:
-            return c.execute(
+            return self._without_duplicates(c, c.execute(
                 """SELECT * FROM releases WHERE is_steelbook=1 AND preorder=1
-                   AND preorder_notified=0 AND hidden=0 AND purchased=0"""
-            ).fetchall()
+                   AND preorder_notified=0 AND hidden=0 AND purchased=0"""))
 
     def mark_preorder_notified(self, ids: list[int]) -> None:
         with self.conn() as c:
             c.executemany("UPDATE releases SET preorder_notified=1 WHERE id=?", [(i,) for i in ids])
 
-    def pending_restock_alerts(self) -> list[sqlite3.Row]:
+    def pending_restock_alerts(self) -> list[dict]:
         with self.conn() as c:
-            return c.execute(
+            return self._without_duplicates(c, c.execute(
                 """SELECT * FROM releases WHERE is_steelbook=1 AND restock_pending=1
-                   AND hidden=0 AND purchased=0"""
-            ).fetchall()
+                   AND hidden=0 AND purchased=0"""))
 
     def mark_restock_notified(self, ids: list[int]) -> None:
         with self.conn() as c:
@@ -277,17 +315,28 @@ class DB:
                    ORDER BY release_date IS NULL, release_date"""
             ).fetchall()
 
+    def drop_bought_from_digest(self) -> None:
+        """Take what is about a film already bought out of the next digest, for good."""
+        with self.conn() as c:
+            bought = self._bought(c)
+            releases = self._with_duplicates(c, c.execute("SELECT * FROM releases WHERE digest_sent=0"))
+            c.executemany("UPDATE releases SET digest_sent=1 WHERE id=?",
+                          [(r["id"],) for r in releases if r["purchased"] or r["duplicate"]])
+            headlines = c.execute("SELECT id, title FROM headlines WHERE digest_sent=0").fetchall()
+            c.executemany("UPDATE headlines SET digest_sent=1 WHERE id=?",
+                          [(h["id"],) for h in headlines if bought.headline(h["title"])])
+
     def mark_digest_sent(self, ids: list[int]) -> None:
         with self.conn() as c:
             c.executemany("UPDATE releases SET digest_sent=1 WHERE id=?", [(i,) for i in ids])
 
     def set_flag(self, rid: int, flag: str, value: bool) -> None:
-        if flag not in {"purchased", "hidden"}:
+        if flag not in {"purchased", "hidden", "wanted"}:
             raise ValueError(flag)
         with self.conn() as c:
             c.execute(f"UPDATE releases SET {flag}=? WHERE id=?", (int(value), rid))
 
-    def list_releases(self, view: str, today: str) -> list[sqlite3.Row]:
+    def list_releases(self, view: str, today: str) -> list[dict]:
         where = {
             "upcoming": f"hidden=0 AND purchased=0 AND {UPCOMING}",
             # A preorder stops being one on release day; the flag itself is frozen
@@ -298,26 +347,30 @@ class DB:
             "all": "1=1",
         }.get(view, "hidden=0 AND purchased=0")
         with self.conn() as c:
-            return c.execute(
+            rows = self._with_duplicates(c, c.execute(
                 f"""SELECT * FROM releases WHERE {LISTED} AND {where}
                     ORDER BY release_date IS NULL, release_date, title""",
-                {"today": today},
-            ).fetchall()
+                {"today": today}))
+        if view in {"purchased", "hidden", "all"}:
+            return rows
+        return [r for r in rows if r["duplicate"] == (view == "duplicates")]
 
     def counts(self, today: str) -> dict:
+        """How many Blu-ray.com entries each view holds (the shops' are in shop_entries)."""
         with self.conn() as c:
-            row = c.execute(
-                f"""SELECT
-                      SUM(hidden=0 AND purchased=0 AND {UPCOMING}) AS upcoming,
-                      SUM(hidden=0 AND purchased=0 AND preorder=1 AND {UPCOMING}) AS preorder,
-                      SUM(purchased=1) AS purchased,
-                      SUM(hidden=1) AS hidden,
-                      SUM(is_steelbook IS NULL) AS unverified,
-                      COUNT(*) AS total
-                    FROM releases WHERE {LISTED}""",
-                {"today": today},
-            ).fetchone()
-            return {k: (row[k] or 0) for k in row.keys()}
+            rows = self._with_duplicates(c, c.execute(f"SELECT * FROM releases WHERE {LISTED}"))
+        open_ = [r for r in rows if not r["purchased"] and not r["hidden"]]
+        upcoming = [r for r in open_ if not r["duplicate"]
+                    and (r["release_date"] is None or r["release_date"] >= today)]
+        return {
+            "upcoming": len(upcoming),
+            "preorder": sum(r["preorder"] for r in upcoming),
+            "purchased": sum(r["purchased"] for r in rows),
+            "duplicates": sum(r["duplicate"] for r in open_),
+            "hidden": sum(r["hidden"] for r in rows),
+            "unverified": sum(r["is_steelbook"] is None for r in rows),
+            "total": len(rows),
+        }
 
     # --- shops ------------------------------------------------------------
     def apply_shop_items(self, shop: str, items: list[dict], *, quiet: bool,
@@ -370,16 +423,15 @@ class DB:
                     {**row, "changed": int(changed), "alert": alert},
                 )
 
-    def pending_shop_alerts(self, shops: Iterable[str]) -> list[sqlite3.Row]:
+    def pending_shop_alerts(self, shops: Iterable[str]) -> list[dict]:
         shops = list(shops)
         if not shops:
             return []
         with self.conn() as c:
-            return c.execute(
-                f"""SELECT * FROM shop_items WHERE alert IS NOT NULL
+            return self._without_duplicates(c, c.execute(
+                f"""SELECT * FROM shop_items WHERE alert IS NOT NULL AND purchased=0
                     AND shop IN ({','.join('?' * len(shops))}) ORDER BY shop, alert, title""",
-                shops,
-            ).fetchall()
+                shops))
 
     def mark_shop_alerted(self, shop: str, ids: list[int]) -> None:
         with self.conn() as c:
@@ -388,18 +440,40 @@ class DB:
                 [(now_iso(), shop, i) for i in ids],
             )
 
-    def shop_in_stock(self, shops: Iterable[str], limit: int = 12) -> list[sqlite3.Row]:
-        """What can be ordered at the shops, most recently listed or restocked first."""
+    def get_shop_item(self, shop: str, pid: int) -> sqlite3.Row | None:
+        with self.conn() as c:
+            return c.execute("SELECT * FROM shop_items WHERE shop=? AND id=?", (shop, pid)).fetchone()
+
+    def set_shop_flag(self, shop: str, pid: int, flag: str, value: bool) -> None:
+        if flag not in {"purchased", "wanted"}:
+            raise ValueError(flag)
+        with self.conn() as c:
+            c.execute(f"UPDATE shop_items SET {flag}=? WHERE shop=? AND id=?", (int(value), shop, pid))
+
+    def shop_entries(self, view: str, shops: Iterable[str]) -> list[dict]:
+        """The shops' share of two views: 'purchased', and 'duplicates' among what the
+        given shops list now. Empty for any other view."""
+        if view not in {"purchased", "duplicates"}:
+            return []
+        shops = set(shops)
+        with self.conn() as c:
+            rows = self._with_duplicates(c, c.execute("SELECT * FROM shop_items ORDER BY title, shop"))
+        if view == "purchased":
+            return [r for r in rows if r["purchased"]]
+        return [r for r in rows if r["duplicate"] and r["listed"] and r["shop"] in shops]
+
+    def shop_in_stock(self, shops: Iterable[str], limit: int = 12) -> list[dict]:
+        """What can be ordered at the shops, most recently listed or restocked first,
+        leaving out what was bought already."""
         shops = list(shops)
         if not shops:
             return []
         with self.conn() as c:
-            return c.execute(
-                f"""SELECT * FROM shop_items WHERE listed=1 AND available=1
+            return self._without_duplicates(c, c.execute(
+                f"""SELECT * FROM shop_items WHERE listed=1 AND available=1 AND purchased=0
                     AND shop IN ({','.join('?' * len(shops))})
-                    ORDER BY since DESC, title LIMIT ?""",
-                [*shops, limit],
-            ).fetchall()
+                    ORDER BY since DESC, title""",
+                shops))[:limit]
 
     def shop_counts(self) -> dict[str, dict]:
         """Per shop: how many 4K steelbooks it lists and how many of them can be ordered."""
